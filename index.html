@@ -363,6 +363,27 @@ const ETAPAS = [
   {k:"reporte",  t:"Reporte"},
 ];
 
+/* ══════════ ESPERAS CON LÍMITE ══════════ */
+/* En un teléfono con la memoria justa, dos cosas se cuelgan sin avisar: el
+   decodificador de imágenes y la base de datos del navegador. No terminan y
+   tampoco fallan: se quedan ahí. Todo lo que venga después nunca ocurre.
+   Así se perdió la foto del tablero: la app quedó esperando para siempre y
+   el operario vio "Pendiente" como si no hubiera hecho nada.
+   TARDE es la respuesta cuando algo no contestó a tiempo o falló. */
+const TARDE = { tarde:true };
+const conTiempo = (p, ms) => Promise.race([
+  Promise.resolve(p).catch(()=>TARDE),
+  new Promise(ok=>setTimeout(()=>ok(TARDE), ms)),
+]);
+
+/* Igual que conTiempo, pero distingue "falló" de "se colgó". La diferencia
+   importa: si algo falló, el siguiente intento puede andar; si se colgó, el
+   que sigue por el mismo camino se va a colgar también y hay que saltárselo. */
+const intenta = (p, ms) => Promise.race([
+  Promise.resolve(p).then(v=>({ok:true, v}), ()=>({falla:true})),
+  new Promise(r=>setTimeout(()=>r({tarde:true}), ms)),
+]);
+
 /* ══════════ ALMACENAMIENTO ══════════ */
 /* Usa IndexedDB en el navegador. Si corre dentro de un entorno con window.storage, lo prefiere. */
 const MEM = {}; let SIN_DISCO = false; let FALLOS_DISCO = 0; let ERROR_DISCO = "";
@@ -391,30 +412,41 @@ const IDB = {
 };
 
 const NATIVO = typeof window!=="undefined" && !!window.storage;
+if(typeof window!=="undefined") window.__IDB = IDB;   // solo para pruebas
 
 const St = {
   /* Leer NUNCA depende de que escribir haya fallado: son operaciones
      distintas. Antes, un solo guardado fallido dejaba de leer el disco por
      el resto de la sesión y escondía datos que sí estaban guardados. */
   async get(k){
-    try{
-      if(NATIVO){ const r=await window.storage.get(k); return r?r.value:null; }
+    const r = await conTiempo((async()=>{
+      if(NATIVO){ const x=await window.storage.get(k); return x?x.value:null; }
       return await IDB.get(k);
-    }catch(e){ return MEM[k]??null; }
+    })(), 10000);
+    return r===TARDE ? (MEM[k]??null) : r;
   },
   async set(k,v){
-    MEM[k]=v;
-    try{
-      if(NATIVO) await window.storage.set(k,v); else await IDB.set(k,v);
+    MEM[k]=v;                       // la copia en memoria queda siempre
+    let falla="";
+    /* Con límite de tiempo. Al volver de la cámara, iOS a veces deja la
+       base de datos del navegador en un estado en que ninguna escritura
+       responde nunca más. Antes eso congelaba la app entera. */
+    const r = await conTiempo((async()=>{
+      try{
+        if(NATIVO) await window.storage.set(k,v); else await IDB.set(k,v);
+        return "ok";
+      }catch(e){ falla = String((e && (e.name||e.message)) || e); return TARDE; }
+    })(), 12000);
+    if(r==="ok"){
       /* Volvió a funcionar: se levanta el aviso */
       if(FALLOS_DISCO){ FALLOS_DISCO=0; SIN_DISCO=false; ERROR_DISCO=""; }
-    }catch(e){
-      ERROR_DISCO = String((e && (e.name||e.message)) || e);
-      /* Un fallo aislado suele ser una foto que no cupo, no el disco caído.
-         Se avisa recién tras varios seguidos, y se deshace apenas uno
-         vuelva a funcionar. Antes bastaba uno y el cartel ya no se iba. */
-      if(++FALLOS_DISCO >= 3) SIN_DISCO = true;
+      return;
     }
+    ERROR_DISCO = falla || "el guardado no respondió";
+    /* Un fallo aislado suele ser una foto que no cupo, no el disco caído.
+       Se avisa recién tras varios seguidos, y se deshace apenas uno
+       vuelva a funcionar. Antes bastaba uno y el cartel ya no se iba. */
+    if(++FALLOS_DISCO >= 3) SIN_DISCO = true;
   },
   async del(k){
     delete MEM[k];
@@ -538,7 +570,10 @@ async function bootstrap(){
   }catch(e){}
   bajaArriendos(true);
   vigilaRespaldo();
+  /* Si quedó una foto esperando, la cámara se llevó la app por delante */
+  S.sinFoto = fotoQueNoLlego();
   pinta();
+  if(S.sinFoto) flash("La última foto no alcanzó a guardarse · vuelve a tomarla", true);
 }
 async function guardaIndice(){
   await St.set("indice", JSON.stringify(S.indice));
@@ -714,45 +749,129 @@ function miniaturaVideo(file){
   });
 }
 
-function comprime(file,max=1800,q=.72){
-  return new Promise((ok,err)=>{
+/* Dibuja algo ya decodificado en un lienzo del tamaño que queremos. */
+function aLienzo(fuente, fw, fh, max, q){
+  const e=Math.min(1, max/Math.max(fw||max, fh||max));
+  const w=Math.max(1,Math.round((fw||max)*e)), h=Math.max(1,Math.round((fh||max)*e));
+  const c=document.createElement("canvas"); c.width=w; c.height=h;
+  const ctx=c.getContext("2d"); if(!ctx) return "";
+  ctx.drawImage(fuente,0,0,w,h);
+  const out=c.toDataURL("image/jpeg",q);
+  c.width=c.height=1;                       // libera el lienzo de inmediato
+  return (out && out.length>64) ? out : "";
+}
+
+/* Lee el archivo tal cual, sin decodificarlo. Es el último recurso: pesa
+   más, pero recupera la foto cuando el decodificador no pudo con ella. */
+function bytesCrudos(file){
+  return new Promise(ok=>{
+    try{
+      const fr=new FileReader();
+      fr.onload=()=>ok(String(fr.result||""));
+      fr.onerror=()=>ok("");
+      fr.readAsDataURL(file);
+    }catch(e){ ok(""); }
+  });
+}
+
+/* Achica la foto para que viaje liviana a Drive.
+   Hay dos caminos. El nuevo (createImageBitmap) le pide al navegador que
+   decodifique y achique de una sola vez; el viejo convertía el archivo a
+   texto, lo volvía a decodificar entero en memoria y recién ahí lo achicaba.
+   Para una foto de 12 megapixeles eso son unos 80 MB de golpe, más de lo
+   que un iPhone le presta a una página web: el navegador la descarga de
+   memoria y la foto se pierde. El camino viejo queda solo de respaldo.
+   Esta función NUNCA falla: si no puede achicar devuelve el original, y si
+   tampoco puede leerlo devuelve vacío, pero siempre contesta. */
+async function comprime(file,max=1800,q=.72){
+  /* Primero el camino liviano: el navegador decodifica y achica de una sola
+     pasada. Si no entiende las opciones (navegador viejo) falla al toque y
+     probamos sin ellas; si en cambio se cuelga, insistir por ahí es perder
+     otros doce segundos para nada, así que saltamos derecho al respaldo. */
+  if(typeof createImageBitmap==="function"){
+    let r = await intenta(createImageBitmap(file,{resizeWidth:max,resizeQuality:"medium"}), 12000);
+    if(r.falla) r = await intenta(createImageBitmap(file), 12000);
+    if(r.ok && r.v){
+      let out="";
+      try{ out=aLienzo(r.v, r.v.width, r.v.height, max, q); }catch(e){}
+      try{ r.v.close && r.v.close(); }catch(e){}
+      if(out) return out;
+    }
+    if(r.tarde) return await conTiempo(bytesCrudos(file), 15000).then(x=>x===TARDE?"":x);
+  }
+  /* Camino antiguo: pasa el archivo a texto, lo decodifica entero en memoria
+     y recién ahí lo achica. Funciona, pero come memoria; queda de respaldo. */
+  const r2 = await intenta(new Promise((ok,err)=>{
     const fr=new FileReader();
     fr.onload=()=>{ const im=new Image();
-      im.onload=()=>{ let{width:w,height:h}=im; const e=Math.min(1,max/Math.max(w,h));
-        w=Math.round(w*e); h=Math.round(h*e);
-        const c=document.createElement("canvas"); c.width=w; c.height=h;
-        c.getContext("2d").drawImage(im,0,0,w,h);
-        ok(c.toDataURL("image/jpeg",q)); };
+      im.onload=()=>{ try{ ok(aLienzo(im, im.width, im.height, max, q)); }catch(e){ err(e); } };
       im.onerror=err; im.src=fr.result; };
     fr.onerror=err; fr.readAsDataURL(file);
-  });
+  }), 12000);
+  if(r2.ok && r2.v) return r2.v;
+  /* Último recurso: el archivo tal cual, sin decodificar. Pesa más, pero la
+     foto llega. Perderla no es una opción. */
+  return await conTiempo(bytesCrudos(file), 15000).then(x=>x===TARDE?"":x);
 }
 
 async function subir(slotKey, files, danoId){
   const r=S.r; const arr=[...files]; if(!arr.length) return;
-  let hechos=0;
-  flash(`Procesando 1 de ${arr.length}…`, true);
-  for(const file of arr){
-    flash(`Procesando ${++hechos} de ${arr.length}…`, true);
-    const id=uid();
-    if(file.type.startsWith("video")){
+  esperaFoto(false);                 // llegó: se borra la marca de la cámara
+  S.sinFoto = "";                    // y se baja el aviso de la foto perdida
+  let hechos=0, listos=0;
+  try{
+    for(const file of arr){
+      flash(`Procesando ${++hechos} de ${arr.length}…`, true);
+      const id=uid();
+      const esVideo = (file.type||"").startsWith("video")
+                      || /\.(mov|mp4|m4v|avi|3gp)$/i.test(file.name||"");
+      const m={ id, tipo:esVideo?"video":"foto", nombre:file.name||"foto.jpg",
+                peso:file.size||0, estado:"procesando" };
+
+      /* El archivo entra a la ficha ANTES de procesarlo, y los bytes
+         originales quedan guardados aparte. Antes era al revés: primero se
+         achicaba la imagen y recién después se anotaba. Si el teléfono se
+         quedaba corto de memoria en el medio, la foto no se anotaba nunca y
+         la pantalla seguía diciendo "Pendiente", como si el operario no
+         hubiera hecho nada. Ahora lo primero que pasa es que la foto existe. */
       ARCHIVOS[id]=file;
-      const m={id,tipo:"video",nombre:file.name,peso:file.size};
-      const th=await miniaturaVideo(file);
-      if(th){ THUMBS[id]=th; await St.set("t:"+id, th); m.thumb=1; }
-      push(slotKey,m,danoId); encolar(r,slotKey,danoId,m);
-    }else{
-      let data; try{ data=await comprime(file); }catch(e){ flash("No se pudo leer la imagen"); continue; }
-      FOTOS[id]=data;
-      await St.set("f:"+id, data);
-      const m={id,tipo:"foto",nombre:file.name,peso:data.length};
-      push(slotKey,m,danoId); encolar(r,slotKey,danoId,m);
+      push(slotKey,m,danoId); pinta();
+
+      let clave="", valor="";             // lo que hay que guardar en el disco
+      if(esVideo){
+        const th=await miniaturaVideo(file);
+        if(th){ THUMBS[id]=th; m.thumb=1; clave="t:"+id; valor=th; }
+      }else{
+        const data = await comprime(file);
+        if(!data){
+          /* No se pudo ni leer. Queda anotada y marcada, nunca invisible. */
+          m.estado="error"; m.detalle="el teléfono no pudo leer la imagen · vuelve a tomarla";
+          delete ARCHIVOS[id]; pinta(); continue;
+        }
+        FOTOS[id]=data; m.peso=data.length;
+        delete ARCHIVOS[id];              // ya está achicada: sube esta, no el original
+        /* El original puede ser .HEIC y lo que sube es JPEG. Sin corregir el
+           nombre, en Drive queda un archivo que dice ser una cosa y es otra,
+           y la vista previa no lo muestra. */
+        m.nombre = (m.nombre||"foto").replace(/\.[^.]+$/,"") + ".jpg";
+        clave="f:"+id; valor=data;
+      }
+      /* La subida a Drive arranca ANTES de guardar la copia local. Guardar en
+         el disco del teléfono puede demorar, y no hay razón para que eso
+         retrase lo único que de verdad importa: que la foto llegue a Drive. */
+      delete m.estado;
+      encolar(r,slotKey,danoId,m);
+      listos++; pinta();
+      if(clave) await St.set(clave, valor);
     }
+  }catch(e){
+    flash("No se pudo agregar el archivo");
+  }finally{
+    /* Pase lo que pase: se guarda, se repinta y se cierra el "Procesando…",
+       que antes podía quedar puesto para siempre. */
+    await guardaFicha(); pinta();
+    if(listos) flash(listos>1 ? listos+" archivos agregados" : "Archivo agregado");
   }
-  await guardaFicha(); pinta();
-  /* Cierra el "Procesando…", que antes quedaba puesto para siempre y
-     parecía que la carga nunca terminaba aunque ya estuviera lista. */
-  flash(arr.length>1 ? arr.length+" archivos agregados" : "Archivo agregado");
 }
 function push(slot,item,danoId){
   const r=S.r;
@@ -3109,8 +3228,11 @@ function cardArchivo(r){
 
 function slotHTML(s,r){
   const ms=r.media[s.k]||[];
+  const perdida = S.sinFoto===s.k && !ms.length
+    ? `<div class="aviso" style="margin:8px 0"><b>Esta foto no alcanzó a guardarse.</b><br>
+         La cámara interrumpió la app antes de que llegara. Vuelve a tomarla.</div>` : "";
   return `<div class="slot"><h4>${s.t} ${ms.length?`<span class="badge ok">${ms.length}</span>`:`<span class="badge warn">Pendiente</span>`}</h4>
-    <p>${s.d}</p>
+    <p>${s.d}</p>${perdida}
     <div class="row">
       <button class="btn ghost sm" data-add="${s.k}" data-tipo="foto" data-cam="1">Tomar foto</button>
       <button class="btn ghost sm" data-add="${s.k}" data-tipo="foto">Elegir archivo</button>
@@ -3464,22 +3586,20 @@ document.addEventListener("visibilitychange", ()=>{
 window.addEventListener("pagehide", ()=>{ alOcultar(); });
 
 function pedirFotoTarea(cam){
-  const inp=document.createElement("input");
-  inp.type="file"; inp.multiple=true; inp.accept="image/*";
-  if(cam) inp.setAttribute("capture","environment");
-  inp.onchange=async()=>{
+  entradaArchivo("image/*", cam, async files=>{
     const t=buscaTarea(S.tarea); if(!t) return;
-    for(const file of [...inp.files]){
+    for(const file of [...files]){
       const id=uid();
-      let data; try{ data=await comprime(file); }catch(e){ flash("No se pudo leer la imagen"); continue; }
+      const data = await comprime(file);
+      if(!data){ flash("El teléfono no pudo leer la imagen · vuelve a tomarla"); continue; }
       FOTOS[id]=data; await St.set("f:"+id, data);
-      t.fotos=(t.fotos||[]).concat([{id, nombre:file.name}]);
-      subeFotoTarea(t, id, file.name);
+      const nombre=(file.name||"foto").replace(/\.[^.]+$/,"")+".jpg";
+      t.fotos=(t.fotos||[]).concat([{id, nombre}]);
+      subeFotoTarea(t, id, nombre);
     }
     if(!(S.borrador && S.borrador.id===t.id)) await tocaTarea(t.id,{fotos:t.fotos});
     modalTarea(t.id);
-  };
-  inp.click();
+  });
 }
 
 /* Las fotos de flota van a Fichas Camperspot/_Flota/<patente>/ */
@@ -3504,13 +3624,62 @@ async function subeFotoTarea(t, fotoId, nombre){
   }catch(e){ /* queda local; se reintenta al volver a abrir la tarea */ }
 }
 
-function pedirArchivo(slot,tipo,cam,danoId){
+/* Las entradas de archivo se quedan en la página mientras esperan.
+   Antes se creaba una suelta, sin enganchar a ningún lado, y se la dejaba
+   ir. Mientras la cámara está abierta el navegador puede descartar lo que
+   nadie sujeta: el operario vuelve con la foto sacada y ya no queda nadie
+   esperándola. Ahora la entrada vive en la página hasta que llega el
+   archivo o hasta que pasan diez minutos sin noticias. */
+let ENTRADAS = [];
+function entradaArchivo(acepta, cam, alRecibir){
   const inp=document.createElement("input");
-  inp.type="file"; inp.multiple=true;
-  inp.accept = tipo==="video" ? "video/*" : tipo==="mixto" ? "image/*,video/*" : "image/*";
-  if(cam) inp.setAttribute("capture","environment");
-  inp.onchange=()=>subir(slot,inp.files,danoId);
+  inp.type="file";
+  inp.accept=acepta;
+  /* Con la cámara se saca una foto a la vez. Pedir "varias" y "cámara" a la
+     vez confunde a algunos teléfonos y terminan sin abrir ninguna. */
+  if(cam) inp.setAttribute("capture","environment"); else inp.multiple=true;
+  inp.style.cssText="position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0";
+  document.body.appendChild(inp);
+  ENTRADAS.push(inp);
+  const limpia=()=>{ ENTRADAS=ENTRADAS.filter(x=>x!==inp); try{ inp.remove(); }catch(e){} };
+  inp.onchange=async()=>{
+    esperaFoto(false);                    // llegó: la app sobrevivió a la cámara
+    try{ await alRecibir(inp.files); }
+    catch(e){ flash("No se pudo agregar el archivo"); }
+    finally{ limpia(); }
+  };
   inp.click();
+  setTimeout(()=>{ if(ENTRADAS.includes(inp) && !(inp.files||[]).length) limpia(); }, 600000);
+  return inp;
+}
+
+/* La cámara del iPhone puede descargar la app de la memoria mientras está
+   abierta. Al volver, la página arranca de cero: el archivo nunca llega y
+   para el operario la foto simplemente se esfumó, sin un solo mensaje.
+   Esta marca se escribe antes de abrir la cámara y se borra apenas llega el
+   archivo. Si al arrancar sigue puesta, esa foto se perdió y hay que
+   decirlo. Va en localStorage porque se escribe al instante y sobrevive a
+   que la página arranque de nuevo. */
+function esperaFoto(slot){
+  try{
+    if(slot) localStorage.setItem("espera-foto", JSON.stringify({slot, t:Date.now()}));
+    else localStorage.removeItem("espera-foto");
+  }catch(e){}
+}
+function fotoQueNoLlego(){
+  try{
+    const raw=localStorage.getItem("espera-foto"); if(!raw) return "";
+    localStorage.removeItem("espera-foto");
+    const d=JSON.parse(raw)||{};
+    return (Date.now()-(d.t||0) < 600000) ? (d.slot||"") : "";
+  }catch(e){ return ""; }
+}
+
+function pedirArchivo(slot,tipo,cam,danoId){
+  if(cam) esperaFoto(slot || ("dano:"+danoId));
+  entradaArchivo(
+    tipo==="video" ? "video/*" : tipo==="mixto" ? "image/*,video/*" : "image/*",
+    cam, files=>subir(slot,files,danoId));
 }
 
 /* ══════════ MODALES ══════════ */
