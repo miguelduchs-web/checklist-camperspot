@@ -1709,6 +1709,37 @@ const abiertasDe = p => FLOTA.tareas.filter(t=>t.patente===p && t.estado!=="list
 const porVencer = d => { if(!d || d < hoy()) return false;
   return (new Date(d) - new Date(hoy())) / 86400000 <= 45; };
 
+/* ---------- mantención por millaje ---------- */
+/* Una mantención no se vence por fecha sino por uso: el vehículo llegó a las
+   millas en que tocaba y nadie la hizo. Avisa 500 millas antes, que es más o
+   menos un arriendo de margen para agendarla sin que la máquina salga pasada.
+   Solo aplica a lo que lleva motor: una casa rodante no tiene mantención. */
+const MARGEN_MANT = 500;
+const llevaMant  = v => !!v && !!TIPOS_VEH[v.tipo||"mh"].mantencion
+                        && Number(v.kmMant)>0 && Number(v.km)>0;
+const mantPasada = v => llevaMant(v) && Number(v.km) >= Number(v.kmMant);
+const mantCerca  = v => llevaMant(v) && !mantPasada(v)
+                        && Number(v.kmMant) - Number(v.km) <= MARGEN_MANT;
+const millasMant = v => Math.abs(Number(v.kmMant) - Number(v.km));
+const textoMant  = v => mantPasada(v)
+  ? `Mantención pasada por ${millasMant(v).toLocaleString("es-CL")} millas`
+  : `Mantención en ${millasMant(v).toLocaleString("es-CL")} millas`;
+
+/* Todo lo que está fuera de plazo en un vehículo, en una sola lista, para que
+   el inicio y la flota digan exactamente lo mismo y no haya que mantener el
+   texto en dos lados. "bad" es que ya se pasó; "warn" es que falta poco. */
+function alertasVeh(v){
+  const out=[];
+  if(mantPasada(v))             out.push({nivel:"bad",  t:textoMant(v)});
+  if(venc(v.rt))                out.push({nivel:"bad",  t:"RT vencida ("+fecha(v.rt)+")"});
+  else if(porVencer(v.rt))      out.push({nivel:"warn", t:"RT vence "+fecha(v.rt)});
+  if(venc(v.permiso))           out.push({nivel:"bad",  t:"Permiso vencido ("+fecha(v.permiso)+")"});
+  else if(porVencer(v.permiso)) out.push({nivel:"warn", t:"Permiso vence "+fecha(v.permiso)});
+  if(mantCerca(v))              out.push({nivel:"warn", t:textoMant(v)});
+  return out;
+}
+const fueraDePlazo = v => alertasVeh(v).some(a=>a.nivel==="bad");
+
 /* Fusión: las tareas se unen por id y gana la versión más reciente.
    Así, si uno agrega y otro cierra al mismo tiempo, no se pierde ninguna. */
 function fusiona(local, remoto){
@@ -2655,9 +2686,12 @@ function vistaInicio(){
     .filter(f=>!q || (f.patente||"").toLowerCase().includes(q) || (f.cliente||"").toLowerCase().includes(q));
   const abiertas=todas.filter(f=>f.estado!=="cerrado");
   const cerradas=todas.filter(f=>f.estado==="cerrado");
-  const alertas=listaFlota().filter(v=>venc(v.rt)||venc(v.permiso));
   const pendFlota=FLOTA.tareas.filter(t=>t.estado!=="listo").length;
-  const proximos=listaFlota().filter(v=>!venc(v.rt)&&!venc(v.permiso)&&(porVencer(v.rt)||porVencer(v.permiso)));
+  /* Documentos vencidos y mantenciones pasadas van juntos: para el que mira
+     el inicio es el mismo problema, una máquina que no debería salir así. */
+  const conAviso = listaFlota().map(v=>({v, a:alertasVeh(v)})).filter(x=>x.a.length);
+  const alertas  = conAviso.filter(x=>x.a.some(y=>y.nivel==="bad"));
+  const proximos = conAviso.filter(x=>!x.a.some(y=>y.nivel==="bad"));
 
   const tarjeta=f=>`<button class="ficha" data-abre="${f.id}" data-fase="${f.fase||""}">
       <b>${esc(f.patente||"Sin patente")}</b>
@@ -2676,12 +2710,14 @@ function vistaInicio(){
       No ve los arriendos ni la flota de los demás, y lo que hagas aquí queda solo en él.
       ${location.search?"":"<br>Si ya lo configuraste en otro lado, pide el enlace desde Ajustes → Copiar enlace."}
       <button class="btn ghost sm" data-act="ajustes" style="margin-top:8px">Conectar ahora</button></div>`}
-    ${(alertas.length||proximos.length)?`<details class="desplegable aviso-doc">
-      <summary>${alertas.length?`<b>${alertas.length} máquina(s) con documentos vencidos</b>`:""}${
+    ${conAviso.length?`<details class="desplegable aviso-doc">
+      <summary>${alertas.length?`<b>${alertas.length} máquina(s) fuera de plazo</b>`:""}${
         alertas.length&&proximos.length?" · ":""}${proximos.length?`${proximos.length} por vencer`:""}</summary>
       <div class="pad">
-        ${alertas.map(v=>`<p style="margin:0 0 4px"><b>${v.patente}</b> ${venc(v.rt)?"RT vencida ("+fecha(v.rt)+")":""}${venc(v.rt)&&venc(v.permiso)?" · ":""}${venc(v.permiso)?"permiso vencido ("+fecha(v.permiso)+")":""}</p>`).join("")}
-        ${proximos.map(v=>`<p style="margin:0 0 4px">${v.patente} ${porVencer(v.rt)?"RT vence "+fecha(v.rt):""}${porVencer(v.rt)&&porVencer(v.permiso)?" · ":""}${porVencer(v.permiso)?"permiso vence "+fecha(v.permiso):""}</p>`).join("")}
+        ${alertas.map(x=>`<p style="margin:0 0 4px"><b>${esc(x.v.patente)}</b> ${
+          esc(x.a.map(y=>y.t).join(" · "))}</p>`).join("")}
+        ${proximos.map(x=>`<p style="margin:0 0 4px">${esc(x.v.patente)} ${
+          esc(x.a.map(y=>y.t).join(" · "))}</p>`).join("")}
         <button class="btn ghost sm" data-act="verFlota" style="margin-top:8px">Ir a la flota</button>
       </div></details>`:""}
     <div class="row" style="margin:14px 0 4px">
@@ -2746,17 +2782,19 @@ function vistaFlota(){
 
   ${veh.map(v=>{
     const ab = abiertasDe(v.patente);
-    const docs = [];
-    if(venc(v.rt)) docs.push("RT vencida");
-    else if(porVencer(v.rt)) docs.push("RT vence "+fecha(v.rt));
-    if(venc(v.permiso)) docs.push("Permiso vencido");
-    else if(porVencer(v.permiso)) docs.push("Permiso vence "+fecha(v.permiso));
-    return `<button class="ficha" data-vehabrir="${v.patente}" data-fase="${ab?"revision":"lista"}">
+    const avisos = alertasVeh(v);
+    /* "Al día" solo cuando de verdad no hay nada. Antes convivía con
+       "RT vencida" al lado, que es decir las dos cosas a la vez. */
+    const alDia = !ab && !avisos.length;
+    return `<button class="ficha" data-vehabrir="${v.patente}" data-fase="${(ab||fueraDePlazo(v))?"revision":"lista"}">
       <b>${esc(etiquetaPat(v.patente))}</b>
-      <small>${esc(v.suc||"")}${v.km?` · ${Number(v.km).toLocaleString("es-CL")} millas`:""}</small>
+      <small>${esc(v.suc||"")}${v.km?` · ${Number(v.km).toLocaleString("es-CL")} millas`:""}${
+        llevaMant(v)&&!mantPasada(v)&&!mantCerca(v)
+          ? ` · mantención a las ${Number(v.kmMant).toLocaleString("es-CL")}` : ""}</small>
       <span class="m">
-        ${ab?`<span class="badge warn">${ab} pendiente${ab>1?"s":""}</span>`:`<span class="badge ok">Al día</span>`}
-        ${docs.map(d=>`<span class="badge bad">${d}</span>`).join("")}
+        ${ab?`<span class="badge warn">${ab} pendiente${ab>1?"s":""}</span>`:""}
+        ${alDia?`<span class="badge ok">Al día</span>`:""}
+        ${avisos.map(a=>`<span class="badge ${a.nivel}">${esc(a.t)}</span>`).join("")}
       </span></button>`;
   }).join("")}`;
 }
@@ -2779,6 +2817,17 @@ function vistaVehiculo(){
       : v.km ? ` · ${Number(v.km).toLocaleString("es-CL")} millas${v.kmFecha?" al "+fecha(v.kmFecha):""}`
       : " · sin millaje registrado"}</p>
 
+  ${!(mantPasada(v)||mantCerca(v)) ? "" : `<div class="aviso">
+    <b>${mantPasada(v)
+      ? `Mantención pasada por ${millasMant(v).toLocaleString("es-CL")} millas.`
+      : `Mantención en ${millasMant(v).toLocaleString("es-CL")} millas.`}</b><br>
+    El millaje actual es ${Number(v.km).toLocaleString("es-CL")} y la próxima mantención
+    estaba fijada en ${Number(v.kmMant).toLocaleString("es-CL")}.
+    ${abiertas.some(t=>t.tipo==="mantencion")
+      ? "Ya hay una tarea de mantención abierta más abajo."
+      : `<br><button class="btn ghost sm" data-act="addMant" style="margin-top:8px">Agendar mantención</button>`}
+    </div>`}
+
   <div class="card"><h3>Por hacer <em>${abiertas.length}</em></h3>
     ${abiertas.length ? abiertas.map(tareaFila).join("")
       : `<div class="pad"><p class="hint" style="margin:0">Nada pendiente en esta máquina.</p></div>`}
@@ -2796,8 +2845,11 @@ function vistaVehiculo(){
     </div>
     ${!TIPOS_VEH[v.tipo||"mh"].mantencion ? "" : `<div class="grid">
       <label class="f"><span>Próxima mantención (millas)</span><input type="number" inputmode="numeric" data-veh="${v.patente}" data-c="kmMant" value="${esc(v.kmMant||"")}" placeholder="Ej: 195000"></label>
-      <label class="f"><span>Faltan</span><input type="text" readonly style="background:#EAEEE0" value="${
-        v.kmMant&&v.km ? Math.max(0, v.kmMant-v.km).toLocaleString("es-CL")+" millas" : "—"}"></label>
+      ${/* Antes esto se quedaba clavado en "0 millas" cuando ya se había
+            pasado, que es justo el caso en que hay que avisar. */""}
+      <label class="f"><span>${mantPasada(v)?"Pasada por":"Faltan"}</span><input type="text" readonly
+        style="background:${mantPasada(v)?"#F5E1DD":"#EAEEE0"}" value="${
+        llevaMant(v) ? millasMant(v).toLocaleString("es-CL")+" millas" : "—"}"></label>
     </div>`}
     <div class="grid">
       <label class="f"><span>Revisión técnica vence</span><input type="date" data-veh="${v.patente}" data-c="rt" value="${v.rt||""}"></label>
@@ -3410,6 +3462,18 @@ document.addEventListener("click", async ev=>{
       S.tarea = S.borrador.id;
       modalTarea(S.borrador.id);
       break;
+    /* La tarea nace escrita, con el millaje del momento anotado. Si después
+       se hace la mantención, ese número dice a qué millaje se hizo. */
+    case "addMant": {
+      const v = FLOTA.veh[S.veh]; if(!v) break;
+      S.borrador = { id:uid(), patente:S.veh, tipo:"mantencion",
+        titulo:"Mantención programada",
+        detalle:`Millaje al agendar: ${Number(v.km).toLocaleString("es-CL")} millas · `
+               +`tocaba a las ${Number(v.kmMant).toLocaleString("es-CL")}.`,
+        estado:"pendiente", fotos:[], creado:Date.now(), act:Date.now() };
+      S.tarea = S.borrador.id;
+      modalTarea(S.borrador.id);
+      break; }
     case "guardarTarea": {
       const b = S.borrador; if(!b) break;
       if(!b.titulo.trim()){ flash("Escribe qué hay que hacer"); break; }
