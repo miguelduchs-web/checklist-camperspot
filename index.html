@@ -266,7 +266,8 @@ const FLOTA_BASE = [
   {patente:"SPBD28", tipo:"mh", suc:"Santiago", mant:"164.435 millas", rt:"2026-12-17", permiso:"2026-03-31"},
   {patente:"SPBD29", tipo:"mh", suc:"Santiago", mant:"156.261 millas", rt:"2025-12-16", permiso:"2026-03-31"},
   {patente:"SDWY74", tipo:"mh", suc:"Santiago", mant:"", rt:"", permiso:""},
-  {patente:"SKY536", tipo:"cr", suc:"Santiago", mant:"", rt:"", permiso:""},
+  {patente:"SKY536", tipo:"cr", nombre:"Springdale", suc:"Santiago", mant:"", rt:"", permiso:""},
+  {patente:"PAW866", tipo:"cr", nombre:"Puma",       suc:"Santiago", mant:"", rt:"", permiso:""},
 ];
 const ORDEN = FLOTA_BASE.map(v=>v.patente);
 const ordenaFlota = l => l.slice().sort((a,b)=>{
@@ -347,7 +348,19 @@ const tipoDe    = pat => (typeof FLOTA!=="undefined" && FLOTA.veh[pat] && FLOTA.
    vehículo leía la MISMA ficha con otro checklist: distinto porcentaje y
    distinta etapa en cada dispositivo. Ahora la ficha se describe sola. */
 const cfgTipo   = r => TIPOS_VEH[(r && r.tipo) || tipoDe(r && r.patente)] || TIPOS_VEH.mh;
-const etiquetaPat = pat => pat ? (TIPOS_VEH[tipoDe(pat)]||TIPOS_VEH.mh).etiqueta+": "+pat : "";
+/* Un vehículo puede tener nombre de pila — "Springdale", "Puma" — que es
+   como lo nombran el operario y el cliente. La patente NO se reemplaza: es
+   la llave que amarra los arriendos, las tareas, las carpetas de Drive y los
+   documentos del vehículo. El nombre manda en pantalla; la patente baja a la
+   línea de abajo, pero nunca desaparece. */
+const nombreVeh = pat => String(
+  (typeof FLOTA!=="undefined" && FLOTA.veh && FLOTA.veh[pat] && FLOTA.veh[pat].nombre)
+  || (FLOTA_BASE.find(v=>v.patente===pat)||{}).nombre || "").trim();
+const etiquetaPat = pat => pat
+  ? (TIPOS_VEH[tipoDe(pat)]||TIPOS_VEH.mh).etiqueta+": "+(nombreVeh(pat)||pat) : "";
+/* La patente, para la línea secundaria. Vacía si el vehículo no tiene nombre,
+   porque ahí la patente ya va arriba y repetirla no aporta. */
+const patAparte = pat => nombreVeh(pat) ? pat : "";
 const gruposRev = r => cfgTipo(r).rev;
 
 const SLOTS = [
@@ -1802,6 +1815,38 @@ async function cargaFlota(){
     if(!v.provisional){ v.sucio = true; arreglados++; }
   }
   if(arreglados){ await St.set("flotaEstado", JSON.stringify(FLOTA)); subeFlota(); }
+  await alineaConFabrica();
+}
+
+/* Sembrar la flota de fábrica solo sirve en un dispositivo vacío. En uno que
+   ya venía trabajando, FLOTA.veh está lleno y un vehículo nuevo de la lista
+   nunca aparecía: eso pasó con la SKY536 y hubo que crearla a mano en cada
+   equipo. Esto trae lo que falte y pone los nombres de pila que falten, una
+   sola vez por dispositivo, y lo marca para que viaje a los demás.
+   Respeta lo borrado a propósito: un vehículo dado de baja no revive. */
+const FABRICA_V = "4";
+async function alineaConFabrica(){
+  if(await St.get("fabricaV") === FABRICA_V) return;
+  let cambios = 0;
+  for(const base of FLOTA_BASE){
+    if(FLOTA.bajas && FLOTA.bajas["v:"+base.patente]) continue;   // lo borraron a propósito
+    const v = FLOTA.veh[base.patente];
+    if(!v){
+      FLOTA.veh[base.patente] = {...base, act:Date.now(), sucio:true};
+      cambios++;
+    }else if(base.nombre && !String(v.nombre||"").trim()){
+      v.nombre = base.nombre;
+      /* Un provisional todavía no es un dato real: se le pone el nombre pero
+         no se marca para subir, o le ganaría a lo que hay en la base. */
+      if(!v.provisional){ v.sucio = true; v.act = Date.now(); }
+      cambios++;
+    }
+  }
+  await St.set("fabricaV", FABRICA_V);
+  if(cambios){
+    await St.set("flotaEstado", JSON.stringify(FLOTA));
+    subeFlota();
+  }
 }
 
 async function bajaFlotaDrive(silencioso){
@@ -2683,7 +2728,11 @@ function nivelSync(){
 function vistaInicio(){
   const q=(S.q||"").toLowerCase().trim();
   const todas=S.indice.filter(f=>f.suc===S.suc)
-    .filter(f=>!q || (f.patente||"").toLowerCase().includes(q) || (f.cliente||"").toLowerCase().includes(q));
+    /* Se busca también por el nombre: el operario va a escribir "springdale",
+       no la patente, que es justo lo que el nombre vino a evitar. */
+    .filter(f=>!q || (f.patente||"").toLowerCase().includes(q)
+                  || nombreVeh(f.patente).toLowerCase().includes(q)
+                  || (f.cliente||"").toLowerCase().includes(q));
   const abiertas=todas.filter(f=>f.estado!=="cerrado");
   const cerradas=todas.filter(f=>f.estado==="cerrado");
   const pendFlota=FLOTA.tareas.filter(t=>t.estado!=="listo").length;
@@ -2694,8 +2743,8 @@ function vistaInicio(){
   const proximos = conAviso.filter(x=>!x.a.some(y=>y.nivel==="bad"));
 
   const tarjeta=f=>`<button class="ficha" data-abre="${f.id}" data-fase="${f.fase||""}">
-      <b>${esc(f.patente||"Sin patente")}</b>
-      <small>${esc(f.cliente||"Sin cliente")}</small>
+      <b>${f.patente?esc(etiquetaPat(f.patente)):"Sin patente"}</b>
+      <small>${patAparte(f.patente)?esc(f.patente)+" · ":""}${esc(f.cliente||"Sin cliente")}</small>
       <span class="m">${fecha(f.fi)} → ${fecha(f.ft)} · ${f.pct}%</span>
     </button>`;
 
@@ -2788,7 +2837,7 @@ function vistaFlota(){
     const alDia = !ab && !avisos.length;
     return `<button class="ficha" data-vehabrir="${v.patente}" data-fase="${(ab||fueraDePlazo(v))?"revision":"lista"}">
       <b>${esc(etiquetaPat(v.patente))}</b>
-      <small>${esc(v.suc||"")}${v.km?` · ${Number(v.km).toLocaleString("es-CL")} millas`:""}${
+      <small>${patAparte(v.patente)?esc(v.patente)+" · ":""}${esc(v.suc||"")}${v.km?` · ${Number(v.km).toLocaleString("es-CL")} millas`:""}${
         llevaMant(v)&&!mantPasada(v)&&!mantCerca(v)
           ? ` · mantención a las ${Number(v.kmMant).toLocaleString("es-CL")}` : ""}</small>
       <span class="m">
@@ -2812,7 +2861,7 @@ function vistaVehiculo(){
       <button class="btn ghost sm" data-act="addTarea" style="margin-left:auto">Agregar tarea</button>
     </div>
     <h2 class="tit" style="font-size:26px;margin:0 0 2px">${esc(etiquetaPat(v.patente))}</h2>
-    <p class="hint" style="margin:0 0 14px">${esc(TIPOS_VEH[v.tipo||"mh"].nombre)} · ${esc(v.suc||"")}${
+    <p class="hint" style="margin:0 0 14px">${patAparte(v.patente)?"Patente "+esc(v.patente)+" · ":""}${esc(TIPOS_VEH[v.tipo||"mh"].nombre)} · ${esc(v.suc||"")}${
       !TIPOS_VEH[v.tipo||"mh"].millaje ? ""
       : v.km ? ` · ${Number(v.km).toLocaleString("es-CL")} millas${v.kmFecha?" al "+fecha(v.kmFecha):""}`
       : " · sin millaje registrado"}</p>
@@ -2840,6 +2889,10 @@ function vistaVehiculo(){
       <label class="f"><span>Tipo</span><select data-veh="${v.patente}" data-c="tipo">
         ${Object.entries(TIPOS_VEH).map(([k,c])=>
           `<option value="${k}" ${(v.tipo||"mh")===k?"selected":""}>${c.nombre}</option>`).join("")}</select></label>
+      ${/* El nombre es solo para mostrar. La patente no se edita: cambiarla
+            dejaría huérfanos los arriendos y las carpetas de Drive. */""}
+      <label class="f"><span>Nombre</span><input type="text" data-veh="${v.patente}" data-c="nombre"
+        value="${esc(v.nombre||"")}" placeholder="Ej: Springdale"></label>
       ${!TIPOS_VEH[v.tipo||"mh"].millaje ? "" :
       `<label class="f"><span>Millaje actual</span><input type="number" inputmode="numeric" data-veh="${v.patente}" data-c="km" value="${esc(v.km||"")}" placeholder="Ej: 189603"></label>`}
     </div>
@@ -3041,7 +3094,7 @@ function secDatos(r){
     <div class="grid">
       <label class="f"><span>Sucursal</span><select data-set="suc">${SUCURSALES.map(s=>`<option ${r.suc===s?"selected":""}>${s}</option>`).join("")}</select></label>
       <label class="f"><span>Patente</span><select data-set="patente"><option value="">Seleccionar…</option>
-        ${veh.map(x=>`<option value="${x.patente}" ${r.patente===x.patente?"selected":""}>${etiquetaPat(x.patente)}${x.suc&&x.suc!==r.suc?" · base "+x.suc:""}</option>`).join("")}</select></label>
+        ${veh.map(x=>`<option value="${x.patente}" ${r.patente===x.patente?"selected":""}>${etiquetaPat(x.patente)}${patAparte(x.patente)?" · "+x.patente:""}${x.suc&&x.suc!==r.suc?" · base "+x.suc:""}</option>`).join("")}</select></label>
     </div>
     ${(()=>{ const ch=choques(r); return ch.length?`<div class="aviso" style="margin:0 0 10px">
       <b>${esc(etiquetaPat(r.patente))} ya tiene un arriendo en esas fechas.</b>
@@ -3768,6 +3821,7 @@ function modalCierre(pend){
 function modalVehiculo(){
   modal(`<h3>Agregar vehículo</h3>
     <label class="f"><span>Patente</span><input type="text" id="nvPat" placeholder="Ej: SFCX21" autocapitalize="characters"></label>
+    <label class="f"><span>Nombre <small style="font-weight:400">(opcional)</small></span><input type="text" id="nvNom" placeholder="Ej: Springdale"></label>
     <div class="grid">
       <label class="f"><span>Tipo</span><select id="nvTipo">${
         Object.entries(TIPOS_VEH).map(([k,c])=>`<option value="${k}">${c.nombre}</option>`).join("")}</select></label>
@@ -3781,7 +3835,8 @@ function modalVehiculo(){
     if(!pat) return flash("Escribe la patente");
     if(FLOTA.veh[pat]) return flash("Esa patente ya existe");
     const tipo = document.getElementById("nvTipo").value || "mh";
-    FLOTA.veh[pat] = {patente:pat, tipo, suc:document.getElementById("nvSuc").value,
+    FLOTA.veh[pat] = {patente:pat, tipo, nombre:(document.getElementById("nvNom").value||"").trim(),
+                      suc:document.getElementById("nvSuc").value,
                       rt:"", permiso:"", act:Date.now(), sucio:true};
     S.flota = listaFlota(); await guardaFlota();
     cierraModal(); pinta(); flash(etiquetaPat(pat)+" agregada");
@@ -3799,7 +3854,8 @@ function modal(html){
 function textoResumen(r){
   const L=[], [n,t]=progTotal(r);
   L.push(`CHECKLIST MOTORHOME — CAMPERSPOT ${r.suc.toUpperCase()}`);
-  L.push(`Patente: ${r.patente||"—"}   Cliente: ${r.cliente||"—"}`);
+  L.push(`Vehículo: ${r.patente?etiquetaPat(r.patente):"—"}${
+    patAparte(r.patente)?`   Patente: ${r.patente}`:""}   Cliente: ${r.cliente||"—"}`);
   L.push(`Arriendo: ${fecha(r.fi)} → ${fecha(r.ft)}`);
   L.push(`Avance: ${Math.round(n/t*100)}%   Estado: ${r.estado}`);
   L.push(`Adicionales: ${(r.adicionales||[]).length?r.adicionales.join(", "):"—"}`);
